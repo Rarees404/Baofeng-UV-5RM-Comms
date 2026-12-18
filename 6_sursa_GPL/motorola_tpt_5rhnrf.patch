@@ -1,0 +1,314 @@
+diff -ruN "repo2/UV-5RM Custom Firmware/firmware-source/src/app/mod.rs" "repo2-moto/UV-5RM Custom Firmware/firmware-source/src/app/mod.rs"
+--- "repo2/UV-5RM Custom Firmware/firmware-source/src/app/mod.rs"	2026-12-15 11:49:07.034007777 +0200
++++ "repo2-moto/UV-5RM Custom Firmware/firmware-source/src/app/mod.rs"	2026-12-15 13:09:08.847823811 +0200
+@@ -216,10 +216,10 @@
+         let settings = storage
+             .load_settings()
+             .unwrap_or(flash_map::Settings::DEFAULT);
+-        let settings = flash_map::Settings {
+-            tx_forbid: true,
+-            ..settings
+-        };
++        // Stock behaviour forces TXINH on at every power-up; this build keeps
++        // whatever the user saved, so TX inhibit survives a power cycle in
++        // either state. A radio that has never been configured still starts
++        // with it on, from `Settings::DEFAULT`. Band limits still apply.
+         let battery_cal = storage.read_battery_calibration();
+ 
+         let mut sides = [
+diff -ruN "repo2/UV-5RM Custom Firmware/firmware-source/src/app/overlay/mod.rs" "repo2-moto/UV-5RM Custom Firmware/firmware-source/src/app/overlay/mod.rs"
+--- "repo2/UV-5RM Custom Firmware/firmware-source/src/app/overlay/mod.rs"	2026-12-15 11:49:07.034204460 +0200
++++ "repo2-moto/UV-5RM Custom Firmware/firmware-source/src/app/overlay/mod.rs"	2026-12-15 12:42:43.937141154 +0200
+@@ -59,6 +59,9 @@
+ /// does the whole compute call the segment makes from `Enter`.
+ const OVERSIZE_HEADROOM: usize = 1024;
+ 
++/// Bytes of `.bss` padding, see `ARENA_ALIGN_PAD`.
++const ARENA_PAD: usize = 8;
++
+ const CANARY: u32 = 0x5A43_414E;
+ const CANARY_WORDS: usize = 4;
+ 
+@@ -668,3 +671,10 @@
+     set_af_out: api_set_af_out,
+     set_agc_fix: api_set_agc_fix,
+ };
++
++/// The apps are linked at a fixed RAM origin (`apps/*/app.x`:
++/// `ORIGIN = 0x200001D0`), so the arena has to start exactly there. Its
++/// address is whatever the firmware's own `.bss` leaves, which moves with
++/// codegen; this pad holds the arena at the address the prebuilt apps expect.
++#[used]
++static mut ARENA_ALIGN_PAD: [u8; ARENA_PAD] = [0; ARENA_PAD];
+diff -ruN "repo2/UV-5RM Custom Firmware/firmware-source/src/app/tx.rs" "repo2-moto/UV-5RM Custom Firmware/firmware-source/src/app/tx.rs"
+--- "repo2/UV-5RM Custom Firmware/firmware-source/src/app/tx.rs"	2026-12-15 11:49:07.034204460 +0200
++++ "repo2-moto/UV-5RM Custom Firmware/firmware-source/src/app/tx.rs"	2026-12-15 11:52:01.989181158 +0200
+@@ -65,6 +65,9 @@
+             app.tx_prohibited = true;
+             return;
+         }
++        if !external && app.radio.talk_permit_enabled() && app.radio.tx_permitted() {
++            app.radio.play_talk_permit(syst);
++        }
+         if app.radio.enter_tx(syst) {
+             app.transmitting = true;
+             app.tot_ticks = 0;
+diff -ruN "repo2/UV-5RM Custom Firmware/firmware-source/src/device/radio/mod.rs" "repo2-moto/UV-5RM Custom Firmware/firmware-source/src/device/radio/mod.rs"
+--- "repo2/UV-5RM Custom Firmware/firmware-source/src/device/radio/mod.rs"	2026-12-15 11:49:07.034716065 +0200
++++ "repo2-moto/UV-5RM Custom Firmware/firmware-source/src/device/radio/mod.rs"	2026-12-15 13:27:34.924225678 +0200
+@@ -15,6 +15,29 @@
+ /// 1000Hz/80ms, 850Hz/80ms
+ const ROGER_TONES: [(u16, u32); 2] = [(100, 80), (85, 80)];
+ 
++/// MOTOTRBO talk permit tone, measured from a recording: G5 C5 G5 E5
++/// (784/523/784/659 Hz), about 40ms each, no gaps. `(fundamental hz/10,
++/// octave hz/10, ms, octave gain)`; the octave gain is set above the
++/// fundamental's fixed 60, about 3 dB brighter than the recording's own
++/// balance ("crisp" variant, the one the user picked).
++/// Channel-free ("courtesy") tone: one short note with its octave, played on
++/// the local speaker when the other station stops transmitting. Same
++/// `(fundamental hz/10, octave hz/10, ms, octave gain)` shape as the talk
++/// permit tone.
++const MOTO_FREE_TONES: [(u16, u16, u32, u8); 1] = [(66, 132, 80, 95)];
++
++/// End-of-transmission tone, sent over the air at PTT release so the other
++/// radios hear it: 660Hz then 520Hz, 45ms each. `(hz/10, ms)`, single
++/// oscillator, as the transmitter can only carry one.
++const MOTO_EOT_TONES: [(u16, u32); 2] = [(66, 45), (52, 45)];
++
++/// A call has to last this long (100us units) before its end is worth a
++/// channel-free tone.
++const FREE_TONE_MIN_OPEN: u32 = 4_000;
++
++const MOTO_TPT_TONES: [(u16, u16, u32, u8); 4] =
++    [(78, 157, 40, 95), (52, 105, 40, 127), (78, 157, 40, 95), (66, 132, 40, 107)];
++
+ const TONE_SETTLE_MS: u32 = 2;
+ 
+ 
+@@ -282,6 +305,9 @@
+ 
+     audio_open: bool,
+     sq_debounce: u8,
++    /// `uptime::now32()` when the squelch last opened, for the channel-free
++    /// tone: a noise blip should not sound like the end of a call.
++    rx_open_at: u32,
+ 
+     rf_parked: bool,
+ 
+@@ -327,6 +353,7 @@
+             rit_offset_hz: 0,
+             audio_open: false,
+             sq_debounce: 0,
++            rx_open_at: 0,
+             rf_parked: false,
+             rssi_open: false,
+             rssi_debounce: 0,
+diff -ruN "repo2/UV-5RM Custom Firmware/firmware-source/src/device/radio/squelch.rs" "repo2-moto/UV-5RM Custom Firmware/firmware-source/src/device/radio/squelch.rs"
+--- "repo2/UV-5RM Custom Firmware/firmware-source/src/device/radio/squelch.rs"	2026-12-15 11:49:07.034814646 +0200
++++ "repo2-moto/UV-5RM Custom Firmware/firmware-source/src/device/radio/squelch.rs"	2026-12-15 13:27:44.453025930 +0200
+@@ -108,6 +108,20 @@
+                 );
+                 board::set_rx_led(self.gpioa, open);
+                 self.set_speaker(open);
++                // Motorola mode: a short tone once the station being received
++                // stops, so you know the channel is yours. Skipped for noise
++                // blips and while monitor holds the squelch open.
++                if open {
++                    self.rx_open_at = crate::hal::uptime::now32();
++                } else if self.roger_tone == RogerTone::Mdc1200
++                    && !self.monitor
++                    && !self.tx_state
++                    && crate::hal::uptime::now32()
++                        .wrapping_sub(self.rx_open_at)
++                        >= FREE_TONE_MIN_OPEN
++                {
++                    self.play_channel_free(syst);
++                }
+             }
+         } else {
+             self.sq_debounce = 0;
+diff -ruN "repo2/UV-5RM Custom Firmware/firmware-source/src/device/radio/tones.rs" "repo2-moto/UV-5RM Custom Firmware/firmware-source/src/device/radio/tones.rs"
+--- "repo2/UV-5RM Custom Firmware/firmware-source/src/device/radio/tones.rs"	2026-12-15 11:49:07.034814646 +0200
++++ "repo2-moto/UV-5RM Custom Firmware/firmware-source/src/device/radio/tones.rs"	2026-12-15 13:27:34.924624809 +0200
+@@ -62,6 +62,75 @@
+         self.play_tone_sequence(syst, &ROGER_TONES, true, false);
+     }
+ 
++    /// MOTOTRBO-style talk permit tone: local speaker only, played on PTT
++    /// press before the transmitter keys up. Never transmitted.
++    pub fn play_talk_permit(&mut self, syst: &mut SYST) {
++        if self.rf_parked {
++            self.fd6818.wake(syst);
++            self.rf_parked = false;
++        }
++        let saved_tone2 = self.fd6818.tone2_word(syst);
++        let mut speaker_connected = false;
++        for &(hz1, hz2, duration_ms, gain2) in &MOTO_TPT_TONES {
++            self.fd6818.sidetone_dual_on(syst, hz1, hz2, gain2);
++            if !speaker_connected {
++                delay::ms(syst, TONE_SETTLE_MS);
++                self.set_speaker(true);
++                speaker_connected = true;
++            }
++            delay::ms(syst, duration_ms);
++        }
++        self.set_speaker(false);
++        self.fd6818.set_tone2_word(syst, saved_tone2);
++        self.fd6818.tx_single_tone_off(syst, false);
++        let state = if self.audio_open {
++            AfOutState::RxAudio
++        } else {
++            AfOutState::Mute
++        };
++        self.fd6818.set_af_out(syst, state, self.cfg.wide_band, self.cfg.modulation);
++        self.set_speaker(self.audio_open);
++    }
++
++    /// Channel-free tone: local speaker only, when the station being received
++    /// stops. Never transmitted.
++    pub fn play_channel_free(&mut self, syst: &mut SYST) {
++        let saved_tone2 = self.fd6818.tone2_word(syst);
++        for &(hz1, hz2, duration_ms, gain2) in &MOTO_FREE_TONES {
++            self.fd6818.sidetone_dual_on(syst, hz1, hz2, gain2);
++            delay::ms(syst, TONE_SETTLE_MS);
++            self.set_speaker(true);
++            delay::ms(syst, duration_ms);
++        }
++        self.set_speaker(false);
++        self.fd6818.set_tone2_word(syst, saved_tone2);
++        self.fd6818.tx_single_tone_off(syst, false);
++        let state = if self.audio_open {
++            AfOutState::RxAudio
++        } else {
++            AfOutState::Mute
++        };
++        self.fd6818.set_af_out(syst, state, self.cfg.wide_band, self.cfg.modulation);
++        self.set_speaker(self.audio_open);
++    }
++
++    /// End-of-transmission tone for Motorola mode, keyed like the stock roger
++    /// beep so the other radios hear it.
++    pub(super) fn play_moto_eot(&mut self, syst: &mut SYST) {
++        self.play_tone_sequence(syst, &MOTO_EOT_TONES, true, false);
++    }
++
++    /// True when ROGER is set to MDC1200: this build repurposes that option
++    /// as "Motorola mode" (talk permit tone on PTT press, nothing on
++    /// release) instead of sending a real MDC1200 burst.
++    pub fn talk_permit_enabled(&self) -> bool {
++        self.roger_tone == RogerTone::Mdc1200
++    }
++
++    pub fn tx_permitted(&self) -> bool {
++        self.tx_allowed.allows(self.cfg.tx_freq_hz) && self.cfg.modulation == Modulation::Fm
++    }
++
+ 
+     pub(super) fn play_mdc1200_tone(&mut self, syst: &mut SYST) {
+         self.fd6818.enter_mdc1200_mode(syst);
+diff -ruN "repo2/UV-5RM Custom Firmware/firmware-source/src/device/radio/txrx.rs" "repo2-moto/UV-5RM Custom Firmware/firmware-source/src/device/radio/txrx.rs"
+--- "repo2/UV-5RM Custom Firmware/firmware-source/src/device/radio/txrx.rs"	2026-12-15 11:49:07.034814646 +0200
++++ "repo2-moto/UV-5RM Custom Firmware/firmware-source/src/device/radio/txrx.rs"	2026-12-15 13:27:34.927130479 +0200
+@@ -178,7 +178,9 @@
+         match self.roger_tone {
+             RogerTone::Off => {}
+             RogerTone::Roger => self.play_roger_tone(syst),
+-            RogerTone::Mdc1200 => self.play_mdc1200_tone(syst),
++            // Motorola mode: permit tone played on PTT press; this is the
++            // end-of-transmission tone the other radios hear.
++            RogerTone::Mdc1200 => self.play_moto_eot(syst),
+         }
+         if self.tail_elimination {
+             self.fd6818.send_tail(syst, true);
+diff -ruN "repo2/UV-5RM Custom Firmware/firmware-source/src/drivers/fd6818b/tx.rs" "repo2-moto/UV-5RM Custom Firmware/firmware-source/src/drivers/fd6818b/tx.rs"
+--- "repo2/UV-5RM Custom Firmware/firmware-source/src/drivers/fd6818b/tx.rs"	2026-12-15 11:49:07.034946950 +0200
++++ "repo2-moto/UV-5RM Custom Firmware/firmware-source/src/drivers/fd6818b/tx.rs"	2026-12-15 11:51:49.639086360 +0200
+@@ -36,6 +36,28 @@
+     /// transmitter left alone (the UI key-beep); `key_tx = true` also keys the
+     /// transmitter so the tone actually goes out over RF (the repeater-access
+     /// tone and roger beep).
++    /// Starts the local sidetone with TWO oscillators at once (REG 0x71 +
++    /// REG 0x72), each its own gain. Never keys the transmitter. Used for the
++    /// MOTOTRBO-style talk permit tone, whose notes each carry their octave.
++    pub fn sidetone_dual_on(&mut self, syst: &mut SYST, hz1_div_10: u16, hz2_div_10: u16, gain2: u8) {
++        self.tx_single_tone_on(syst, hz1_div_10, false);
++        self.write_reg(syst, REG_FSK_BAUD, Self::tone_reg_word(hz2_div_10 as u32 * 10));
++        let gain = self.read_reg(syst, REG_TONE_GAIN);
++        self.write_reg(
++            syst,
++            REG_TONE_GAIN,
++            (gain & 0x7000) | 0x8000 | (60 << 8) | 0x0080 | (gain2 as u16 & 0x7F),
++        );
++    }
++
++    pub fn tone2_word(&mut self, syst: &mut SYST) -> u16 {
++        self.read_reg(syst, REG_FSK_BAUD)
++    }
++
++    pub fn set_tone2_word(&mut self, syst: &mut SYST, word: u16) {
++        self.write_reg(syst, REG_FSK_BAUD, word);
++    }
++
+     pub fn tx_single_tone_on(
+         &mut self,
+         syst: &mut SYST,
+diff -ruN "repo2/UV-5RM Custom Firmware/firmware-source/src/main.rs" "repo2-moto/UV-5RM Custom Firmware/firmware-source/src/main.rs"
+--- "repo2/UV-5RM Custom Firmware/firmware-source/src/main.rs"	2026-12-15 11:49:07.035321309 +0200
++++ "repo2-moto/UV-5RM Custom Firmware/firmware-source/src/main.rs"	2026-12-15 13:09:08.848066650 +0200
+@@ -12,6 +12,9 @@
+ mod hal;
+ mod ui;
+ 
++/// How long the boot logo stays on screen at power-up.
++const BOOT_LOGO_HOLD_MS: u32 = 800;
++
+ use at32f421_pac as pac;
+ use core::fmt::Write;
+ use cortex_m_rt::entry;
+@@ -332,8 +335,13 @@
+     );
+     app.init_battery_samples();
+ 
+-    // Boot logo and startup tune removed to save flash.
++    // Boot logo: painted from SPI flash, then held briefly before the UI
++    // takes over. The startup tune stays removed.
++    ui::backdrop::draw_boot_logo(display.as_draw_target(), &mut |addr, buf| {
++        app.storage_mut().read_raw(addr, buf)
++    });
+     backlight.on();
++    hal::delay::ms(&mut cp.SYST, BOOT_LOGO_HOLD_MS);
+ 
+     let mut ui_state = ui::UiState::new();
+ 
+diff -ruN "repo2/UV-5RM Custom Firmware/firmware-source/src/ui/backdrop.rs" "repo2-moto/UV-5RM Custom Firmware/firmware-source/src/ui/backdrop.rs"
+--- "repo2/UV-5RM Custom Firmware/firmware-source/src/ui/backdrop.rs"	2026-12-15 11:49:07.035484599 +0200
++++ "repo2-moto/UV-5RM Custom Firmware/firmware-source/src/ui/backdrop.rs"	2026-12-15 13:08:02.218341121 +0200
+@@ -49,6 +49,15 @@
+     }
+ }
+ 
++/// Paints the stored boot logo over the whole screen, as stored. Used for the
++/// splash screen at power-up.
++pub(crate) fn draw_boot_logo<D>(lcd: &mut D, read: &mut dyn FnMut(u32, &mut [u8]))
++where
++    D: DrawTarget<Color = Rgb565>,
++{
++    paint_image(lcd, read, BOOT_LOGO_ADDR, 0, 0, SCREEN_W, super::SCREEN_H, 0);
++}
++
+ /// Repaint part of a menu with the dimmed boot logo.
+ pub(crate) fn draw_backdrop<D>(
+     lcd: &mut D,
+diff -ruN "repo2/UV-5RM Custom Firmware/firmware-source/src/ui/mod.rs" "repo2-moto/UV-5RM Custom Firmware/firmware-source/src/ui/mod.rs"
+--- "repo2/UV-5RM Custom Firmware/firmware-source/src/ui/mod.rs"	2026-12-15 11:49:07.035484599 +0200
++++ "repo2-moto/UV-5RM Custom Firmware/firmware-source/src/ui/mod.rs"	2026-12-15 13:08:02.218048872 +0200
+@@ -2,7 +2,7 @@
+ 
+ pub(crate) mod boot;
+ pub(crate) mod cps;
+-mod backdrop;
++pub(crate) mod backdrop;
+ mod icons;
+ mod launcher;
+ mod list;
